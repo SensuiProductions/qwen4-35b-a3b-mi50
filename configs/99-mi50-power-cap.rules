@@ -1,0 +1,9 @@
+# Keep AMD Instinct MI50 (PCI device 0x66a1) at 120W PPT cap on boot.
+# Install to /etc/udev/rules.d/99-mi50-power-cap.rules, then run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger -s hwmon
+#
+# Replace KERNELS=="0000:03:00.0" with your card's PCI BDF (from `lspci -D | grep 66a1`),
+# or remove KERNELS==... if you only have one MI50/MI60 in the system.
+# Remove this file and write 190000000 to power1_cap to restore the default 190W cap.
+
+ACTION=="add|change", SUBSYSTEM=="hwmon", ATTR{name}=="amdgpu", KERNELS=="0000:03:00.0", SUBSYSTEMS=="pci", DRIVERS=="amdgpu", ATTRS{device}=="0x66a1", ATTR{power1_cap}="120000000"

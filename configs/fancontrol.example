@@ -1,0 +1,20 @@
+# Example /etc/fancontrol snippet for a passive AMD Instinct MI50 cooled by a motherboard PWM header.
+# Tested with 120W PPT cap (see 99-mi50-power-cap.rules):
+#   - 30% PWM floor up to 72 C GPU junction
+#   - Smooth ramp to 100% PWM at 84 C junction
+#   - 2s polling interval with 3-sample moving average to prevent fan hunting
+#
+# IMPORTANT: Replace the hwmon/pwm/fan paths below with your actual motherboard fan header
+# and amdgpu junction sensor sysfs file (e.g. /sys/class/drm/cardX/device/hwmon/hwmonY/temp2_input,
+# or a `!/path/to/helper` command on Debian/Ubuntu lm-sensors). Do NOT copy paths blindly.
+
+INTERVAL=2
+FCTEMPS=/path/to/board-hwmon/pwmX=/path/to/amdgpu-hwmon/temp2_input
+FCFANS=/path/to/board-hwmon/pwmX=/path/to/board-hwmon/fanX_input
+MINTEMP=/path/to/board-hwmon/pwmX=72
+MAXTEMP=/path/to/board-hwmon/pwmX=84
+MINSTART=/path/to/board-hwmon/pwmX=100
+MINSTOP=/path/to/board-hwmon/pwmX=77
+MINPWM=/path/to/board-hwmon/pwmX=77
+MAXPWM=/path/to/board-hwmon/pwmX=255
+AVERAGE=/path/to/board-hwmon/pwmX=3

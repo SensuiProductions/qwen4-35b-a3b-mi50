@@ -1,0 +1,313 @@
+diff --git a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
+index d3c0ca0f..b460a3b2 100644
+--- a/engine/cmake/backends/hip.cmake
++++ b/engine/cmake/backends/hip.cmake
+@@ -11,6 +11,12 @@ macro(strata_hip_gfx906_toolchain)
+   enable_language(HIP)
+   find_package(hip REQUIRED)
+   find_package(hipblas REQUIRED)
++  find_package(rocblas CONFIG QUIET)
++  if(TARGET roc::rocblas)
++    set(STRATA_ROCBLAS_AVAILABLE ON)
++  else()
++    set(STRATA_ROCBLAS_AVAILABLE OFF)
++  endif()
+   add_library(CUDA::cudart INTERFACE IMPORTED)
+   target_link_libraries(CUDA::cudart INTERFACE hip::host)
+   target_compile_definitions(CUDA::cudart INTERFACE STRATA_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index cce8af67..655f5e2d 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -504,7 +504,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
+     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
+   endif()
+-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
++  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
+     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
+     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
+     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index daa37397..c349fd20 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -105,6 +105,34 @@ __device__ unsigned long long g_f16_nonfinite = 0;
+ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
+     float* y = Y + (int64_t) blockIdx.x * ldy;
+     const __half* h = reinterpret_cast<const __half*>(y);
++    if (!count_nonfinite && !g_f16_range_on_g && (n & 7) == 0 && ((uintptr_t) y & 15u) == 0) {
++        // 128-bit vectorized reverse-block widening (8 halves -> 2x float4 per thread).
++        const int64_t n8 = n >> 3;
++        const int64_t nb = (n8 + blockDim.x - 1) / blockDim.x;
++        const uint4* __restrict__ h4 = reinterpret_cast<const uint4*>(h);
++        float4* __restrict__ y4 = reinterpret_cast<float4*>(y);
++        for (int64_t b = nb - 1; b >= 0; --b) {
++            const int64_t c8 = b * blockDim.x + threadIdx.x;
++            float4 lo, hi;
++            if (c8 < n8) {
++                const uint4 raw = h4[c8];
++                const __half2* hp = reinterpret_cast<const __half2*>(&raw);
++                const float2 f0 = __half22float2(hp[0]);
++                const float2 f1 = __half22float2(hp[1]);
++                const float2 f2 = __half22float2(hp[2]);
++                const float2 f3 = __half22float2(hp[3]);
++                lo = make_float4(f0.x, f0.y, f1.x, f1.y);
++                hi = make_float4(f2.x, f2.y, f3.x, f3.y);
++            }
++            __syncthreads();
++            if (c8 < n8) {
++                y4[2 * c8] = lo;
++                y4[2 * c8 + 1] = hi;
++            }
++            __syncthreads();
++        }
++        return;
++    }
+     const int64_t nb = (n + blockDim.x - 1) / blockDim.x;
+     for (int64_t b = nb - 1; b >= 0; --b) {
+         const int64_t c = b * blockDim.x + threadIdx.x;
+@@ -118,12 +146,88 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
+ }
+ // BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
+ __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
++    if (!g_f16_range_on_g && (n & 7) == 0 && ((uintptr_t) s & 15u) == 0 && ((uintptr_t) d & 15u) == 0) {
++        const int64_t n8 = n >> 3;
++        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(s);
++        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(d);
++        const int64_t stride = (int64_t) gridDim.x * blockDim.x;
++        for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n8; i += stride) {
++            const uint4 sv = s4[i];
++            const uint32_t w[4] = {sv.x, sv.y, sv.z, sv.w};
++            __half2 out_h[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float f0 = __uint_as_float((w[j] & 0xFFFFu) << 16);
++                const float f1 = __uint_as_float(w[j] & 0xFFFF0000u);
++                const float c0 = isnan(f0) ? f0 : fminf(fmaxf(f0, -65504.0f), 65504.0f);
++                const float c1 = isnan(f1) ? f1 : fminf(fmaxf(f1, -65504.0f), 65504.0f);
++                out_h[j] = __floats2half2_rn(c0, c1);
++            }
++            d4[i] = *reinterpret_cast<const uint4*>(out_h);
++        }
++        return;
++    }
+     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+         const float f = __uint_as_float((uint32_t) s[i] << 16);
+         if (g_f16_range_on_g) f16_range_note_g(0, f);
+         d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));   // as hf_sat: a NaN stays NaN
+     }
+ }
++#if defined(STRATA_HIP_GFX906)
++// Direct FP16-X x BF16-W -> FP32-Y kernel for ultra-narrow N <= 4 projections on gfx906 (Wave64),
++// skipping bf16_to_f16_rows conversion, rocBLAS small-N padding, and widen_rows_f16.
++template <int N_FIXED>
++__global__ void __launch_bounds__(256, 2)
++gfx906_f16_bf16_small_n_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
++                               float* __restrict__ Y, int64_t K, int64_t ldy) {
++    const int64_t t = blockIdx.x;
++    const int tid = threadIdx.x;
++    const uint4* __restrict__ x4 = reinterpret_cast<const uint4*>(X + t * K);
++    const int64_t k8 = K >> 3;
++    float acc[N_FIXED];
++#pragma unroll
++    for (int n = 0; n < N_FIXED; ++n) acc[n] = 0.0f;
++    for (int64_t i = tid; i < k8; i += 256) {
++        const uint4 xv = x4[i];
++        const __half2* xh = reinterpret_cast<const __half2*>(&xv);
++        float xf[8];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 f = __half22float2(xh[j]);
++            xf[2 * j] = f.x;
++            xf[2 * j + 1] = f.y;
++        }
++#pragma unroll
++        for (int n = 0; n < N_FIXED; ++n) {
++            const uint4 wv = reinterpret_cast<const uint4*>(W + (int64_t) n * K)[i];
++            const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
++            float s = acc[n];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float w0 = __uint_as_float((wu[j] & 0xFFFFu) << 16);
++                const float w1 = __uint_as_float(wu[j] & 0xFFFF0000u);
++                s = fmaf(xf[2 * j], w0, s);
++                s = fmaf(xf[2 * j + 1], w1, s);
++            }
++            acc[n] = s;
++        }
++    }
++    __shared__ float smem[4][N_FIXED];
++    const int wid = tid >> 6;
++    const int lane = tid & 63;
++#pragma unroll
++    for (int n = 0; n < N_FIXED; ++n) {
++        float v = acc[n];
++#pragma unroll
++        for (int off = 32; off > 0; off >>= 1) v += __shfl_down(v, off, 64);
++        if (lane == 0) smem[wid][n] = v;
++    }
++    __syncthreads();
++    if (tid < N_FIXED) {
++        Y[t * ldy + tid] = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
++    }
++}
++#endif
+ #endif
+ }  // namespace
+ 
+@@ -560,7 +664,7 @@ struct RocBlasState {
+     }
+ };
+ 
+-std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
++std::unique_ptr<RocBlasState> create_rocblas_state(void* stream, void* workspace, size_t ws_bytes) {
+     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
+     if (!path || !*path) return nullptr;
+     auto state = std::make_unique<RocBlasState>();
+@@ -569,6 +673,7 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+         return nullptr;
+     }
+     rocblas_set_stream(state->handle, (hipStream_t) stream);
++    if (workspace && ws_bytes > 0) (void) rocblas_set_workspace(state->handle, workspace, ws_bytes);
+     char version[128] = {0};
+     if (rocblas_get_version_string(version, sizeof version) != rocblas_status_success) {
+         std::fprintf(stderr, "prefill gemm: rocBLAS version query failed; its default kernels run\n");
+@@ -794,7 +899,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
+     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
+ #endif
+ #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+-    rocblas_state_ = create_rocblas_state(stream).release();
++    rocblas_state_ = create_rocblas_state(stream, workspace_, ws_bytes_).release();
+ #endif
+     return true;
+ }
+@@ -805,6 +910,11 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
+     workspace_ = workspace;
+     ws_bytes_ = ws_bytes;
+     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
++#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
++    if (rocblas_state_ && workspace_ && ws_bytes_ > 0) {
++        (void) rocblas_set_workspace(static_cast<RocBlasState*>(rocblas_state_)->handle, workspace_, ws_bytes_);
++    }
++#endif
+ #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+     if (hipblaslt_state_) {
+         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
+@@ -874,7 +984,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
+     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
+ #endif
+ #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+-    rocblas_state_ = create_rocblas_state(stream).release();
++    rocblas_state_ = create_rocblas_state(stream, workspace_, ws).release();
+ #endif
+     if (scratch_elems > 0) {
+         if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
+@@ -1170,6 +1280,20 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
+     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
+         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
+         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
++#if defined(STRATA_HIP_GFX906)
++        static const bool small_n_on = [] {
++            const char* v = std::getenv("STRATA_HIP_SMALL_N_GEMM");
++            return v == nullptr || (v[0] != '0' && v[0] != '\0');
++        }();
++        if (small_n_on && ldx == 0 && (K & 7) == 0 && N >= 1 && N <= 4) {
++            cudaStream_t st = (cudaStream_t) stream_;
++            if (N == 4)      gfx906_f16_bf16_small_n_kernel<4><<<(unsigned) T, 256, 0, st>>>(X, W, Y, K, ldy);
++            else if (N == 1) gfx906_f16_bf16_small_n_kernel<1><<<(unsigned) T, 256, 0, st>>>(X, W, Y, K, ldy);
++            else if (N == 2) gfx906_f16_bf16_small_n_kernel<2><<<(unsigned) T, 256, 0, st>>>(X, W, Y, K, ldy);
++            else             gfx906_f16_bf16_small_n_kernel<3><<<(unsigned) T, 256, 0, st>>>(X, W, Y, K, ldy);
++            return;
++        }
++#endif
+         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
+         for (int64_t r0 = 0; r0 < N; r0 += rows) {
+diff --git a/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt b/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt
+new file mode 100644
+index 00000000..1fd340aa
+--- /dev/null
++++ b/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt
+@@ -0,0 +1,81 @@
++# rocBLAS solution indices for the prompt path's FP16-out GEMMs; valid for this architecture and rocBLAS build only
++# rows: type N K ldy T solution   (type f16o: FP16 in, FP16 out, FP32 compute; Gemm::f16_inplace)
++# solution: rocBLAS's solution index, or `default` where its own choice measured best at that bucket
++STRATA_ROCBLAS_TUNING_V1 gfx906 5.5.0.cd957402309
++f16o 8192 2048 8192 64 -605557541   # 0.494881 ms -> 0.264907 ms
++f16o 8192 2048 8192 256 default   # 0.731628 ms
++f16o 8192 2048 8192 512 default   # 1.18598 ms
++f16o 8192 2048 8192 1024 default   # 2.31776 ms
++f16o 8192 2048 8192 2048 default   # 5.09126 ms
++f16o 8192 2048 8192 4096 default   # 11.0975 ms
++f16o 4096 2048 4096 64 -605557546   # 0.162454 ms -> 0.15152 ms
++f16o 4096 2048 4096 256 -605557544   # 0.583521 ms -> 0.393708 ms
++f16o 4096 2048 4096 512 -605557559   # 0.896375 ms -> 0.739575 ms
++f16o 4096 2048 4096 1024 -605557559   # 1.83419 ms -> 1.34822 ms
++f16o 4096 2048 4096 2048 -605557559   # 4.02929 ms -> 2.50257 ms
++f16o 4096 2048 4096 4096 -605557637   # 6.45356 ms -> 5.36988 ms
++f16o 32 2048 64 64 -605557489   # 0.243627 ms -> 0.0768533 ms
++f16o 32 2048 64 256 -605557499   # 0.242561 ms -> 0.0746137 ms
++f16o 32 2048 64 512 -605557497   # 0.243254 ms -> 0.0773867 ms
++f16o 32 2048 64 1024 -605557497   # 0.245601 ms -> 0.0848537 ms
++f16o 32 2048 64 2048 -605557551   # 0.265014 ms -> 0.13136 ms
++f16o 32 2048 64 4096 -605557551   # 0.429547 ms -> 0.181067 ms
++f16o 2048 4096 2048 64 -605557546   # 1.05414 ms -> 0.21984 ms
++f16o 2048 4096 2048 256 -605557545   # 1.45216 ms -> 0.509495 ms
++f16o 2048 4096 2048 512 -605557544   # 0.996055 ms -> 0.929655 ms
++f16o 2048 4096 2048 1024 -605557631   # 2.36961 ms -> 1.6544 ms
++f16o 2048 4096 2048 2048 -605557559   # 4.46166 ms -> 2.96571 ms
++f16o 2048 4096 2048 4096 -605557635   # 5.99953 ms -> 5.61495 ms
++f16o 256 8192 256 64 -605557497   # 0.639948 ms -> 0.280587 ms
++f16o 256 8192 256 256 -605557499   # 0.633495 ms -> 0.334294 ms
++f16o 256 8192 256 512 -605557544   # 0.915575 ms -> 0.446881 ms
++f16o 256 8192 256 1024 -605557544   # 0.964855 ms -> 0.693868 ms
++f16o 256 8192 256 2048 -605557545   # 1.39846 ms -> 1.25766 ms
++f16o 256 8192 256 4096 -605557636   # 2.66219 ms -> 2.17014 ms
++f16o 8192 256 8192 64 -605557546   # 0.0442667 ms -> 0.0346667 ms
++f16o 8192 256 8192 256 -605557554   # 0.113653 ms -> 0.0960537 ms
++f16o 8192 256 8192 512 -605557558   # 0.216107 ms -> 0.155894 ms
++f16o 8192 256 8192 1024 -605557634   # 0.405868 ms -> 0.274667 ms
++f16o 8192 256 8192 2048 -605557635   # 0.835735 ms -> 0.544801 ms
++f16o 8192 256 8192 4096 -605557634   # 1.8176 ms -> 1.07371 ms
++f16o 4 8192 4 64 -605557499   # 0.629601 ms -> 0.282347 ms
++f16o 4 8192 4 256 -605557499   # 0.628161 ms -> 0.284374 ms
++f16o 4 8192 4 512 -605557497   # 0.634881 ms -> 0.291734 ms
++f16o 4 8192 4 1024 -605557497   # 0.675788 ms -> 0.310401 ms
++f16o 4 8192 4 2048 -605557497   # 0.734775 ms -> 0.355574 ms
++f16o 4 8192 4 4096 -605557493   # 1.77936 ms -> 0.596908 ms
++f16o 512 2048 512 64 -605557499   # 0.083307 ms -> 0.0773337 ms
++f16o 512 2048 512 256 -605557544   # 0.174027 ms -> 0.09568 ms
++f16o 512 2048 512 512 -605557545   # 0.244961 ms -> 0.146294 ms
++f16o 512 2048 512 1024 -605557544   # 0.385014 ms -> 0.250667 ms
++f16o 512 2048 512 2048 -605557544   # 0.584375 ms -> 0.451414 ms
++f16o 512 2048 512 4096 -605557636   # 0.987842 ms -> 0.750028 ms
++f16o 128 2048 128 64 -605557497   # 0.0811733 ms -> 0.0746667 ms
++f16o 128 2048 128 256 -605557499   # 0.0828803 ms -> 0.0771203 ms
++f16o 128 2048 128 512 -605557497   # 0.0936537 ms -> 0.0872537 ms
++f16o 128 2048 128 1024 -605557544   # 0.148107 ms -> 0.11664 ms
++f16o 128 2048 128 2048 -605557551   # 0.267254 ms -> 0.199254 ms
++f16o 128 2048 128 4096 -605557545   # 0.579841 ms -> 0.334561 ms
++f16o 256 2048 256 64 -605557499   # 0.0806937 ms -> 0.07504 ms
++f16o 256 2048 256 256 -605557489   # 0.0975467 ms -> 0.089227 ms
++f16o 256 2048 256 512 -605557545   # 0.166027 ms -> 0.0971203 ms
++f16o 256 2048 256 1024 -605557544   # 0.23568 ms -> 0.153707 ms
++f16o 256 2048 256 2048 -605557555   # 0.475148 ms -> 0.282187 ms
++f16o 256 2048 256 4096 -605557544   # 0.786615 ms -> 0.503788 ms
++f16o 2048 512 2048 64 -605557546   # 0.0372267 ms -> 0.0284803 ms
++f16o 2048 512 2048 256 -605557544   # 0.081067 ms -> 0.061547 ms
++f16o 2048 512 2048 512 -605557544   # 0.131253 ms -> 0.0961603 ms
++f16o 2048 512 2048 1024 -605557541   # 0.19184 ms -> 0.172374 ms
++f16o 2048 512 2048 2048 -605557634   # 0.409921 ms -> 0.285334 ms
++f16o 2048 512 2048 4096 -605557633   # 0.539841 ms -> 0.500481 ms
++f16o 8192 2048 8192 8192 default   # 22.9641 ms
++f16o 4096 2048 4096 8192 -605557559   # 14.0907 ms -> 11.294 ms
++f16o 32 2048 64 8192 -605557545   # 0.820587 ms -> 0.26512 ms
++f16o 2048 4096 2048 8192 -605557637   # 12.7166 ms -> 11.6341 ms
++f16o 256 8192 256 8192 -605557637   # 5.19536 ms -> 3.66779 ms
++f16o 8192 256 8192 8192 -605557633   # 4.19323 ms -> 2.32757 ms
++f16o 4 8192 4 8192 -605557545   # 2.00816 ms -> 0.905547 ms
++f16o 512 2048 512 8192 -605557636   # 1.94368 ms -> 1.36864 ms
++f16o 128 2048 128 8192 -605557637   # 1.09691 ms -> 0.552 ms
++f16o 256 2048 256 8192 -605557637   # 1.17979 ms -> 0.821067 ms
++f16o 2048 512 2048 8192 default   # 1.03835 ms
