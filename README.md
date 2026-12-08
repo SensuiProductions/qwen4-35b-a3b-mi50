@@ -2,9 +2,7 @@
 
 [English](README_en.md) · by [@hudiniiii](https://x.com/hudiniiii)
 
-在单张被动散热 AMD Instinct MI50 16GB（`gfx906`，Vega 20）+ Intel Core i5-13400F + 64GB DDR5 + Linux 主机上，基于 [Strata](https://github.com/Niko1221/Strata) 运行 `Qwen4-35B-A3B`（`UD-Q4_K_M`，256K 上下文，MTP `spec=4`）的 HIP 算子补丁、`rocBLAS` 调优表与 120W 限功配置。
-
-仓库仅归档单卡 Linux 实测的补丁、调优表与启动配置，不包含预编译的 ROCm 环境包或模型权重。
+在单张被动散热 AMD Instinct MI50 16GB（`gfx906`，Vega 20）+ Intel Core i5-13400F + 64GB DDR5 + Linux 主机上，基于 [Strata](https://github.com/Niko1221/Strata) 运行 `Qwen4-35B-A3B`（`UD-Q4_K_M`，256K 上下文，MTP `spec=4`）的 HIP 算子补丁、`rocBLAS` 调优表与 120W 限功配置（不含预编译 ROCm 包或模型权重）。
 
 ---
 
@@ -14,9 +12,9 @@ MI50 16GB 具备 1,024 GB/s 的 HBM2 理论带宽（`mclk` 1,000 MHz）、原生
 
 上游 Strata 在 `-DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF` 构建下默认未开启 `STRATA_ROCBLAS_AVAILABLE`，`STRATA_HIP_PROMPT_F16=0` 时冷读 Prefill 约 555–579 tok/s，K-quants（`Q4_K`/`Q5_K`/`Q6_K`）未走 Tile-8 `i8b_kernel`，`k8v4` 注意力也走通用标量路径。
 
-以下数据均在 `udev` 锁 120W 功耗下测得（`Qwen4-35B-A3B UD-Q4_K_M`、`kv=k8v4`、`--ple-io direct`、`--spec 4`、`STRATA_ROUTE_TAIL_SKIP=0`）。日常写代码场景下，120W 单路 MTP Decode 随草稿接受率在 82–101 tok/s 之间（默认 190W 下最高 103 tok/s；120 轮真实 Agent 会话均值为 76.1 tok/s）。
+以下数据均在 `udev` 锁 120W 功耗下测得（`Qwen4-35B-A3B UD-Q4_K_M`、`kv=k8v4`、`--ple-io direct`、`--spec 4 --spec-min-p 0.5`、`STRATA_ROUTE_TAIL_SKIP=0`）。更新 12 月 7 日新版 MTP 权重前，日常 120W 单路解码在 76–101 tok/s 之间（默认 190W 最高 103 tok/s；120 轮真实 Agent 会话均值 76.1 tok/s）；换用 12 月 7 日新版 MTP 权重后，英文代码基准解码升至 107.6 tok/s。
 
-| 配置（全程 120W） | 切块 | 满块 Prefill | 12.6K 端到端冷读 | 短基准 Decode (英文 / 中文) |
+| 配置（全程 120W） | 切块 | 满块 Prefill | 端到端冷读（默认 12.6K） | 短基准 Decode (英文 / 中文) |
 | :--- | :---: | :---: | :---: | :---: |
 | 原版 `gfx906` 默认 (`PROMPT_F16=0`) | 1024 | 602–656 tok/s | 579.3 tok/s (21.84 s) | 84.0 / 80.2 tok/s |
 | 社区 32GB MI50 参照 (`Strata#8409`, `Q8_0`, `K=2`) | 4096 | 753–786 tok/s | - | 76.2–82.6 tok/s |
@@ -24,13 +22,21 @@ MI50 16GB 具备 1,024 GB/s 的 HBM2 理论带宽（`mclk` 1,000 MHz）、原生
 | + 单缓冲 K-quant Tile-8 (`i8b_kernel`) | 8192 | 1,216.2 tok/s | 1,114.7 tok/s (11.35 s) | 87.8 / 82.1 tok/s |
 | + Wave64 `k8v4` `fdot2` 注意力（8K 切块） | 8192 | **1,238.4 tok/s** | **1,138.1 tok/s** (11.12 s) | 84.4 / 82.2 tok/s |
 | + Wave64 `k8v4` `fdot2` 注意力（4K 切块） | 4096 | 1,102–1,166 tok/s | 1,027.0 tok/s (12.32 s) | 85.9 / 81.4 tok/s |
+| + 换用 12 月 7 日新版 MTP 权重（4K 切块，基线对照） | 4096 | 1,119–1,177 tok/s | 1,018.2 tok/s (8.5K, 8.31 s) | **108.0 / 84.3 tok/s** |
+| + 6 路 `f16_io` 直连 + 单遍 `dot2` QSA（4K 切块） | 4096 | 1,184–1,236 tok/s | 1,064.9 tok/s (8.5K, 7.95 s) | **107.6 / 83.9 tok/s** |
+
+*注：最后两行使用 Qwen 12 月 7 日新版 MTP 权重（`Qwen/Qwen4-35B-A3B` `e45bb952` / `unsloth/Qwen4-35B-A3B-GGUF` `400b9113`），代码草稿接受率由 `77.1%` 升至 `93.5%`（8K 三探针召回 Decode `101.3 tok/s`，接受率 `93.8%`）。在 Strata 的动态早停（`--spec-min-p 0.5`）下，`--spec 4` 实测优于 `--spec 2`（代码 `107.6` vs `94.2 tok/s`，8K 召回 `101.3` vs `84.3 tok/s`）。*
 
 ### 主要算子与引擎改动
 
 1. **77 行 `f16o` `rocBLAS` 调优表与 workspace 绑定**（[`configs/gfx906-rocblas-5.5.0.cd957402309.txt`](configs/gfx906-rocblas-5.5.0.cd957402309.txt)、[`patches/0001-upstream-main-209be8e6-gfx906-prefill-gemm-rocblas.patch`](patches/0001-upstream-main-209be8e6-gfx906-prefill-gemm-rocblas.patch)）：在 `STRATA_HIP_GFX906` 下启用 `STRATA_ROCBLAS_AVAILABLE=1`，将预分配缓冲区传入 `rocblas_set_workspace`，并按 `(N, K, ldy, T)` 维度匹配 FP32 累加的 `rocBLAS` kernel。
 2. **128-bit FP16/BF16 预处理与 Wave64 小矩阵 BF16 直算核**（`gemm.cu`）：将 `widen_rows_f16` 与 `bf16_to_f16_rows` 改为 128-bit 向量读写；对 `N <= 4` 的窄 BF16 投影（如 Hyper-Connection inject `N=4, K=8192` 与共享专家门控 `N=1, K=2048`）直接由单个 Wave64 核完成 `FP16 * BF16 -> FP32` 归约（8K 块下 40 层 `hc read: inject` 耗时 `52 ms`）。
 3. **单缓冲 `<= 32 KiB` LDS K-quant Tile-8 `i8b_kernel`**（`i8_expert.cuh`，`STRATA_I8B_KQUANT=1`）：将 `Q4_K`/`Q5_K`/`Q6_K` 与 `IQ4_XS` 的 Tile-8 共享内存控制在 26.1–27.2 KiB（满足 MI50 `<= 32 KiB` 2 blocks/CU 驻留条件），并使用三操作数 `v_dot4_i32_i8`。8K 块下 `gemm gate/up` 从 `2,139 ms` 降至 `1,807 ms`，输出与 Tile-4 逐比特一致。
-4. **Wave64 `k8v4` `fdot2` 注意力核与 ELF 静态检查**（`qsa_decode_attn.cu`、[`tools/elf-audit-gfx906.py`](tools/elf-audit-gfx906.py)）：8K 块下 `qsa attn` 从 `1,189 ms` 降至 `1,010 ms`；AMDHSA fatbin 静态检查确认全部热核实例 0 寄存器溢出（`<= 128` VGPR）。
+4. **Wave64 `k8v4` `fdot2` 解码注意力核**（`qsa_decode_attn.cu`）：8K 块下 `qsa attn` 从 `1,189 ms` 降至 `1,010 ms`。
+5. **6 路 `f16_io` 直连、单遍 `dot2` QSA Prompt Attention 与 ELF 静态检查**（`prefill.cpp`、`qsa_prompt_attn.cu`、`mtp.cpp`、[`tools/elf-audit-gfx906.py`](tools/elf-audit-gfx906.py)）：
+   - 补齐 `mtp.cpp` 3 处 `defined(STRATA_HIP_GFX906)` 守卫；
+   - 接入 6 路 `Gemm::f16_io_` FP16 输出直连（`STRATA_HC_MIX_H16` / `GDN_Z` / `PF_QKV` / `PF_BO` / `PF_SHEXP` / `PF_LO`），消除中间 `widen_rows_f16` 往返，4K 满块净省 ~59 ms；
+   - 接入 `G=8` + `k8v4`/`int8` 双模单遍在线 Softmax `v_dot2_f32_f16` Prompt Attention（`STRATA_QSA_PF_DOT2_GFX906=1`，Q 驻寄存器、仅占 73–80 VGPR 与 16 KiB LDS，3–4 blocks/CU），4K 满块 `qsa attn` 由 `570 ms` 降至 `416 ms`（1.37×）；AMDHSA fatbin 静态检查确认全部热核实例 0 寄存器溢出（`<= 128` VGPR）。
 
 ---
 
@@ -59,7 +65,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger -s hwmon
 
 ---
 
-## 3. 多槽并发与中途 Prefill 记录（`--batch 2` vs `--batch 4`）
+## 3. 多槽并发与途中 Prefill 瓶颈说明（`--batch 2` vs `--batch 4`）
 
 120 轮写代码 Agent 日志（累计 923 万输入 tokens，前缀复用率 96.3%，MTP 接受率 76.9%）中，单路平均解码为 76.1 tok/s。但开启 `--batch 4` 同时跑 4 个频繁调用工具的 Agent 时，尽管出字槽位单步瞬时速率仍有 ~54 tok/s，单路平均吞吐会跌至 10–12.5 tok/s。
 
@@ -69,7 +75,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger -s hwmon
 3. **热专家槽临时借用**：Prefill 会临时借用部分显存专家缓存槽作激活缓冲，增加插空解码落回 DDR5 CPU 线程的比例。
 4. **多槽批模式不走 MTP**：多槽同时活跃时退回每步 1 token，不启用单路 MTP 草稿加速。
 
-单张 16GB MI50 日常设为 `--batch 2`、配合 `--conversation-cache-mib 3072` 与 `--kv-resident 40960`（偏单路大文件首字延迟用 `--prefill 4096`，偏双路平顺度用 `1024`），多数轮次能留在单路 MTP 路径上。
+单张 16GB MI50 日常设为 `--batch 2`、配合 `--conversation-cache-mib 3072` 与 `--kv-resident 40960`（偏单路大文件首字延迟用 `--prefill 4096`，偏双路平顺度用 `1024`），多数轮次可维持单路 MTP 加速。
 
 ---
 
@@ -94,7 +100,7 @@ qwen4-35b-a3b-mi50/
   ```bash
   git -C /path/to/Strata apply --check patches/0001-upstream-main-209be8e6-gfx906-prefill-gemm-rocblas.patch
   ```
-- `patches/0002-wave1-7-gfx906-full-reference.patch`：基于 `d1c3a351` 的完整 `gfx906` 引擎改动参考补丁（含 K-quant Tile-8 `i8_expert.cuh`、Wave64 `k8v4` `fdot2` `qsa_decode_attn.cu`、Wave64 0-spill MMVQ/GDN/Router 核及 `.cpp` `STRATA_HIP_GFX906` 守卫）。
+- `patches/0002-wave1-7-gfx906-full-reference.patch`：基于上游 `Niko1221/Strata` commit `d1c3a351` 的完整 `gfx906` 引擎改动参考补丁（含 K-quant Tile-8 `i8_expert.cuh`、Wave64 `k8v4` `fdot2` `qsa_decode_attn.cu`、单遍 `dot2` `qsa_prompt_attn.cu`、6 路 `f16_io` 直连、Wave64 0-spill MMVQ/GDN/Router 核及 `.cpp` `STRATA_HIP_GFX906` 守卫）。
 - `configs/run-qwen4-16gb.sh`：启动脚本模板（需要全无损 KV 时可将 `KV_TYPE` 改为 `int8`）。
 - `tools/elf-audit-gfx906.py` 与 `tools/thermal-guard.py`：
   ```bash
@@ -102,14 +108,16 @@ qwen4-35b-a3b-mi50/
   python3 tools/thermal-guard.py --pci-bdf 0000:03:00.0 --board-hwmon nct6687 --fan-input fan6_input --out ./run-log -- ./your-cmd
   ```
 
-## 相关 `gfx906` 项目
+## 致谢与相关 `gfx906` 项目
 
 - [Niko1221/Strata](https://github.com/Niko1221/Strata) — 本项目所基于的上游本地推理引擎
-- [LianHe-BI/dual-mi50-strata-x99](https://github.com/LianHe-BI/dual-mi50-strata-x99) 与 [xxDoman/strata-gfx906](https://github.com/xxDoman/strata-gfx906) — 双路 MI50 Strata 补丁包与 `gfx906` 容器镜像
+- [LianHe-BI/dual-mi50-strata-x99](https://github.com/LianHe-BI/dual-mi50-strata-x99)（MIT）— 6 路 `f16_io` FP16 直连与 Zero-LDS Q `v_dot2_f32_f16` 单遍 QSA Prompt Attention 的核心参考设计（本仓适配至 `G=8` 与 `k8v4`）
+- [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 与 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) — 12 月 7 日新版 MTP 投机解码权重更新
+- [xxDoman/strata-gfx906](https://github.com/xxDoman/strata-gfx906) — `gfx906` 容器镜像构建
 - [sixvolts/reinstinct](https://github.com/sixvolts/reinstinct) 与 [0c33/mi50-vllm-lab](https://github.com/0c33/mi50-vllm-lab) — 面向 MI50 / MI60 的自定义 Wave64 HIP 推理内核
 - [nlzy/vllm-gfx906](https://github.com/nlzy/vllm-gfx906) 与 [mixa3607/ML-gfx906](https://github.com/mixa3607/ML-gfx906) — Vega 20 社区维护的 vLLM 与 ROCm 软件栈构建
 - [LaoBro/ComfyUI-GPU-Tuning](https://github.com/LaoBro/ComfyUI-GPU-Tuning) — ComfyUI `gfx906` / RDNA2 算子调优
 
 ## 许可
 
-MIT License。[Strata](https://github.com/Niko1221/Strata) 由 `@coldniko`（Niko1221）以 MIT 协议开源。
+MIT License。

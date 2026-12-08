@@ -31,7 +31,7 @@ if [[ ! -d "$PACK_DIR" ]]; then
   exit 1
 fi
 
-export STRATA_ROUTE_TAIL_SKIP=0
+export STRATA_ROUTE_TAIL_SKIP="${STRATA_ROUTE_TAIL_SKIP:-0}"
 
 # gfx906 prefill & Wave64 attention switches (ignored on stock builds without the full gfx906 patch)
 export STRATA_HIP_PROMPT_F16="${STRATA_HIP_PROMPT_F16:-1}"
@@ -44,6 +44,13 @@ export STRATA_GDN_HEAD="${STRATA_GDN_HEAD:-1}"
 export STRATA_GDN_PP="${STRATA_GDN_PP:-2}"
 export STRATA_GDN_NOY="${STRATA_GDN_NOY:-1}"
 export STRATA_GDN_CONVL2="${STRATA_GDN_CONVL2:-2}"
+export STRATA_HC_MIX_H16="${STRATA_HC_MIX_H16:-1}"
+export STRATA_GDN_Z_H16="${STRATA_GDN_Z_H16:-1}"
+export STRATA_PF_QKV_H16="${STRATA_PF_QKV_H16:-1}"
+export STRATA_PF_BO_H16="${STRATA_PF_BO_H16:-1}"
+export STRATA_PF_SHEXP_H16="${STRATA_PF_SHEXP_H16:-1}"
+export STRATA_PF_LO_H16="${STRATA_PF_LO_H16:-1}"
+export STRATA_QSA_PF_DOT2_GFX906="${STRATA_QSA_PF_DOT2_GFX906:-1}"
 if [[ -f "$TUNING_FILE" ]]; then
   export STRATA_ROCBLAS_TUNING="$TUNING_FILE"
 fi
