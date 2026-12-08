@@ -1,6 +1,6 @@
 # qwen4-35b-a3b-mi50
 
-[English](README_en.md)
+[English](README_en.md) · by [@hudiniiii](https://x.com/hudiniiii)
 
 在单张被动散热 AMD Instinct MI50 16GB（`gfx906`，Vega 20）+ Intel Core i5-13400F + 64GB DDR5 + Linux 主机上，基于 [Strata](https://github.com/Niko1221/Strata) 运行 `Qwen4-35B-A3B`（`UD-Q4_K_M`，256K 上下文，MTP `spec=4`）的 HIP 算子补丁、`rocBLAS` 调优表与 120W 限功配置。
 
