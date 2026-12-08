@@ -1,6 +1,6 @@
 # qwen4-35b-a3b-mi50
 
-[中文说明](README.md)
+[中文说明](README.md) · by [@hudiniiii](https://x.com/hudiniiii)
 
 HIP kernel patches, `rocBLAS` tuning table, and 120W power/thermal configs for running `Qwen4-35B-A3B` (`UD-Q4_K_M`, 256K context, MTP `spec=4`) on a single passive AMD Instinct MI50 16GB (`gfx906`, Vega 20) + Intel Core i5-13400F + 64GB DDR5 Linux host with [Strata](https://github.com/Niko1221/Strata).
 
